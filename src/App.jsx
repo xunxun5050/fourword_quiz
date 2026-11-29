@@ -6,6 +6,7 @@ import {
   FaCheck,
   FaClock,
   FaFileAlt,
+  FaFire,
   FaHome,
   FaImage,
   FaInfoCircle,
@@ -49,6 +50,9 @@ const STORAGE_KEYS = {
   playerId: "sjse_player_id",
   soundMuted: "sjse_sound_muted",
   savedWords: "sjse_saved_words",
+  streak: "sjse_streak",
+  dailyChallenge: "sjse_daily_challenge",
+  gradeProgress: "sjse_grade_progress",
 };
 const MAX_LEADERBOARD_ENTRIES = 5;
 
@@ -73,6 +77,9 @@ const GRADE_LABELS = {
 const IDIOM_ENABLED_GRADES = new Set(GRADE_KEYS.slice(GRADE_KEYS.indexOf("6")));
 const LOW_IDIOM_GRADES = new Set(["6", "jun5"]);
 const MIN_IDIOM_DISTRACTOR_POOL = 8;
+const DAILY_COUNT = 10;
+const MASTER_MIN_PLAYS = 3;
+const MASTER_MIN_ACCURACY = 80;
 const SUB_MODE_LABELS = {
   idiom: "사자성어",
   word: "단어",
@@ -672,6 +679,115 @@ function loadSavedWords() {
 
 function saveSavedWords(savedWords) {
   localStorage.setItem(STORAGE_KEYS.savedWords, JSON.stringify(savedWords));
+}
+
+function loadJson(key, fallback) {
+  if (typeof window === "undefined") return fallback;
+
+  try {
+    const parsed = JSON.parse(localStorage.getItem(key) || "null");
+    return parsed && typeof parsed === "object" ? parsed : fallback;
+  } catch {
+    return fallback;
+  }
+}
+
+function saveJson(key, value) {
+  try {
+    localStorage.setItem(key, JSON.stringify(value));
+  } catch {
+    // 저장 공간을 쓸 수 없어도 게임은 계속된다.
+  }
+}
+
+function getYesterdayKey() {
+  return getTodayKey(new Date(Date.now() - 24 * 60 * 60 * 1000));
+}
+
+// 하루에 한 판이라도 풀면 출석이 이어진다. 어제까지 이어졌다면 오늘 안에 다시 풀어야 유지된다.
+function loadStreak() {
+  const saved = loadJson(STORAGE_KEYS.streak, {});
+  return {
+    last: typeof saved.last === "string" ? saved.last : "",
+    count: Number(saved.count) || 0,
+    best: Number(saved.best) || 0,
+  };
+}
+
+function getStreakDays(streak) {
+  return streak.last === getTodayKey() || streak.last === getYesterdayKey() ? streak.count : 0;
+}
+
+function bumpStreak(streak) {
+  const today = getTodayKey();
+  if (streak.last === today) return streak;
+
+  const count = streak.last === getYesterdayKey() ? streak.count + 1 : 1;
+  return { last: today, count, best: Math.max(streak.best, count) };
+}
+
+function loadDailyChallenge() {
+  const saved = loadJson(STORAGE_KEYS.dailyChallenge, {});
+  return {
+    date: typeof saved.date === "string" ? saved.date : "",
+    score: Number(saved.score) || 0,
+    total: Number(saved.total) || 0,
+  };
+}
+
+function loadGradeProgress() {
+  return loadJson(STORAGE_KEYS.gradeProgress, {});
+}
+
+function addGradeProgress(progress, grade, score, attempted) {
+  const current = progress[grade] || { plays: 0, correct: 0, attempted: 0 };
+  return {
+    ...progress,
+    [grade]: {
+      plays: current.plays + 1,
+      correct: current.correct + score,
+      attempted: current.attempted + attempted,
+    },
+  };
+}
+
+function getGradeSummary(progress, grade) {
+  const entry = progress[grade];
+  if (!entry || entry.attempted === 0) return null;
+
+  const accuracy = Math.round((entry.correct / entry.attempted) * 100);
+  return {
+    accuracy,
+    plays: entry.plays,
+    mastered: entry.plays >= MASTER_MIN_PLAYS && accuracy >= MASTER_MIN_ACCURACY,
+  };
+}
+
+// 날짜를 씨앗으로 쓰는 난수. 같은 날에는 누구에게나 같은 문제 묶음이 나온다.
+function createSeededRandom(seedText) {
+  let seed = 0;
+  for (const char of seedText) {
+    seed = (Math.imul(seed, 31) + char.charCodeAt(0)) >>> 0;
+  }
+
+  return () => {
+    seed = (seed + 0x6d2b79f5) >>> 0;
+    let value = seed;
+    value = Math.imul(value ^ (value >>> 15), value | 1);
+    value ^= value + Math.imul(value ^ (value >>> 7), value | 61);
+    return ((value ^ (value >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+function buildDailyQueue(dateKey) {
+  const random = createSeededRandom(`daily-${dateKey}`);
+  const pool = [...idioms].sort((a, b) => a.id.localeCompare(b.id));
+  for (let index = pool.length - 1; index > 0; index -= 1) {
+    const swapIndex = Math.floor(random() * (index + 1));
+    [pool[index], pool[swapIndex]] = [pool[swapIndex], pool[index]];
+  }
+
+  return pool.slice(0, DAILY_COUNT).map((item) => ({ kind: "idiom", item }));
 }
 
 function getTodayKey(date = new Date()) {
@@ -1330,6 +1446,22 @@ function reducer(state, action) {
         resultSaved: false,
       };
     }
+    case "DAILY_START": {
+      return {
+        ...initialState,
+        phase: "playing",
+        mode: "daily",
+        difficulty: state.difficulty,
+        grade: state.grade,
+        subMode: state.subMode,
+        currentQuestion: makeSavedQuestion(action.queue[0]),
+        questionNumber: 1,
+        savedQueue: action.queue,
+        totalStartedAt: action.now,
+        questionStartedAt: action.now,
+        resultSaved: false,
+      };
+    }
     case "START": {
       const now = action.now;
       const { question, usedIds } = buildNextQuestion([], {
@@ -1388,9 +1520,10 @@ function reducer(state, action) {
     }
     case "NEXT": {
       if (state.phase !== "feedback") return state;
-      const savedNext = state.mode === "saved" ? state.savedQueue[state.questionNumber] : null;
+      const isQueued = state.mode === "saved" || state.mode === "daily";
+      const savedNext = isQueued ? state.savedQueue[state.questionNumber] : null;
       const { question, usedIds } =
-        state.mode === "saved"
+        isQueued
           ? { question: savedNext ? makeSavedQuestion(savedNext) : null, usedIds: state.usedIds }
           : buildNextQuestion(state.usedIds, {
               mode: state.mode,
@@ -1427,7 +1560,7 @@ function reducer(state, action) {
       return {
         ...initialState,
         difficulty: state.difficulty,
-        mode: state.mode === "saved" ? "casual" : state.mode,
+        mode: state.mode === "saved" || state.mode === "daily" ? "casual" : state.mode,
         grade: state.grade,
         subMode: state.subMode,
       };
@@ -1462,6 +1595,10 @@ function App() {
   const [showExitConfirm, setShowExitConfirm] = useState(false);
   const [showGameInfo, setShowGameInfo] = useState(false);
   const [savedWords, setSavedWords] = useState(loadSavedWords);
+  const [streak, setStreak] = useState(loadStreak);
+  const [dailyChallenge, setDailyChallenge] = useState(loadDailyChallenge);
+  const [gradeProgress, setGradeProgress] = useState(loadGradeProgress);
+  const [autoSavedCount, setAutoSavedCount] = useState(0);
   const [showSavedWords, setShowSavedWords] = useState(false);
   const [savedWordsExportState, setSavedWordsExportState] = useState("idle");
   const [isHidden, setIsHidden] = useState(
@@ -1592,15 +1729,16 @@ function App() {
 
     if (state.phase !== "playing" && state.phase !== "feedback") return;
 
-    // 저장한 단어 시험은 시간 제한이 없다.
-    const isTimed = state.mode !== "saved";
+    // 저장한 단어 시험은 시간 제한이 없고, 오늘의 도전은 문제당 시간만 있다.
+    const hasQuestionTimer = state.mode !== "saved";
+    const hasTotalTimer = hasQuestionTimer && state.mode !== "daily";
 
-    if (isTimed && totalLeft <= 0) {
+    if (hasTotalTimer && totalLeft <= 0) {
       dispatch({ type: "END" });
       return;
     }
 
-    if (isTimed && state.phase === "playing" && questionLeft <= 0) {
+    if (hasQuestionTimer && state.phase === "playing" && questionLeft <= 0) {
       dispatch({ type: "ANSWER", answer: null, now });
       return;
     }
@@ -1622,9 +1760,48 @@ function App() {
   useEffect(() => {
     if (state.phase !== "result" || state.resultSaved) return;
 
+    if (state.attempted > 0) {
+      setStreak((current) => {
+        const next = bumpStreak(current);
+        if (next !== current) saveJson(STORAGE_KEYS.streak, next);
+        return next;
+      });
+    }
+
     if (state.mode === "saved") {
+      setAutoSavedCount(0);
       dispatch({ type: "MARK_SAVED" });
       return;
+    }
+
+    // 틀린 문제는 저장한 단어에 자동으로 담아 바로 복습할 수 있게 한다.
+    const knownIds = new Set(savedWords.map((item) => item.id));
+    const missed = [];
+    state.history.forEach((record) => {
+      if (!record.correct && !knownIds.has(record.source.id)) {
+        knownIds.add(record.source.id);
+        missed.push({ ...record.source, savedAt: new Date().toISOString() });
+      }
+    });
+    if (missed.length > 0) {
+      setSavedWords((current) => [...missed, ...current]);
+    }
+    setAutoSavedCount(missed.length);
+
+    if (state.mode === "daily") {
+      if (dailyChallenge.date !== getTodayKey()) {
+        const nextDaily = { date: getTodayKey(), score: state.score, total: state.attempted };
+        saveJson(STORAGE_KEYS.dailyChallenge, nextDaily);
+        setDailyChallenge(nextDaily);
+      }
+      dispatch({ type: "MARK_SAVED" });
+      return;
+    }
+
+    if (state.mode === "grade" && state.attempted > 0) {
+      const nextProgress = addGradeProgress(gradeProgress, state.grade, state.score, state.attempted);
+      saveJson(STORAGE_KEYS.gradeProgress, nextProgress);
+      setGradeProgress(nextProgress);
     }
 
     const leaderboardEntry =
@@ -1666,9 +1843,13 @@ function App() {
     dispatch({ type: "MARK_SAVED" });
   }, [
     accuracy,
+    dailyChallenge,
     dailyLeaderboard,
+    gradeProgress,
+    savedWords,
     state.attempted,
     state.difficulty,
+    state.grade,
     state.history,
     state.mode,
     state.phase,
@@ -1788,6 +1969,12 @@ function App() {
     const startedAt = Date.now();
     setNow(startedAt);
     dispatch({ type: "SAVED_START", queue, now: startedAt });
+  }
+
+  function startDailyChallenge() {
+    const startedAt = Date.now();
+    setNow(startedAt);
+    dispatch({ type: "DAILY_START", queue: buildDailyQueue(getTodayKey()), now: startedAt });
   }
 
   function startGame() {
@@ -1945,12 +2132,17 @@ function App() {
             onShowGameInfo={() => setShowGameInfo(true)}
             onShowSavedWords={() => setShowSavedWords(true)}
             onSoundToggle={toggleSoundMuted}
+            onStartDaily={startDailyChallenge}
             onStartSavedQuiz={startSavedQuiz}
             onStart={
               state.mode === "casual" && !IS_TOSS ? showLeaderboardPreview : startGame
             }
             savedCount={savedWords.length}
             soundMuted={soundMuted}
+            streakDays={getStreakDays(streak)}
+            streakDoneToday={streak.last === getTodayKey()}
+            dailyDone={dailyChallenge.date === getTodayKey() ? dailyChallenge : null}
+            gradeProgress={gradeProgress}
           />
         )}
 
@@ -1987,6 +2179,7 @@ function App() {
         {state.phase === "result" && (
           <ResultView
             accuracy={accuracy}
+            autoSavedCount={autoSavedCount}
             difficulty={state.difficulty}
             mode={state.mode}
             grade={state.grade}
@@ -1997,13 +2190,20 @@ function App() {
             onExportImage={exportImageResult}
             onExportText={exportTextResult}
             onHome={() => dispatch({ type: "HOME" })}
-            onRestart={state.mode === "saved" ? startSavedQuiz : startGame}
+            onRestart={
+              state.mode === "saved"
+                ? startSavedQuiz
+                : state.mode === "daily"
+                  ? startDailyChallenge
+                  : startGame
+            }
             onShowSavedWords={() => setShowSavedWords(true)}
             onToggleSaveWord={toggleSavedWord}
             playerProfile={playerProfile}
             savedWords={savedWords}
             score={state.score}
             stats={stats}
+            streakDays={getStreakDays(streak)}
           />
         )}
 
@@ -2159,7 +2359,7 @@ function Hud({
 
       {phase !== "home" && (
         <div className="hud-metrics" aria-label="게임 정보">
-          {mode === "saved" ? (
+          {mode === "saved" || mode === "daily" ? (
             <Metric
               icon={<FaStar />}
               label="남은 문제"
@@ -2188,10 +2388,13 @@ function Hud({
             </button>
           ))}
         </div>
-      ) : mode === "saved" ? (
-        <div aria-label="저장한 단어 시험" className="difficulty-chip">
+      ) : mode === "saved" || mode === "daily" ? (
+        <div
+          aria-label={mode === "saved" ? "저장한 단어 시험" : "오늘의 도전"}
+          className="difficulty-chip"
+        >
           <span>모드</span>
-          <strong>저장한 단어</strong>
+          <strong>{mode === "saved" ? "저장한 단어" : "오늘의 도전"}</strong>
         </div>
       ) : (
         <div
@@ -2244,10 +2447,15 @@ function HomeView({
   onShowSavedWords,
   onSoundToggle,
   onStart,
+  onStartDaily,
   onStartSavedQuiz,
   onSubModeChange,
+  dailyDone,
+  gradeProgress,
   savedCount,
   soundMuted,
+  streakDays,
+  streakDoneToday,
   subMode,
 }) {
   const [savedMenuOpen, setSavedMenuOpen] = useState(false);
@@ -2301,6 +2509,29 @@ function HomeView({
             <p className="landing-lead">
               {isGradeMode ? "한자급수 대비 스프린트" : "60초 사자성어 스프린트"}
             </p>
+          </div>
+
+          <div className="daily-card">
+            <div className="daily-streak">
+              <FaFire aria-hidden="true" className={streakDays > 0 ? "is-lit" : ""} />
+              <div>
+                <strong>{streakDays > 0 ? `${streakDays}일 연속` : "출석 시작"}</strong>
+                <small>
+                  {streakDoneToday ? "오늘 출석 완료" : "오늘 한 판이면 이어져요"}
+                </small>
+              </div>
+            </div>
+            <button className="daily-start" onClick={onStartDaily} type="button">
+              <FaCalendarDay aria-hidden="true" />
+              <span>
+                오늘의 도전
+                <small>
+                  {dailyDone
+                    ? `완료 ${dailyDone.score}/${dailyDone.total} · 재도전`
+                    : `사자성어 ${DAILY_COUNT}문제`}
+                </small>
+              </span>
+            </button>
           </div>
 
           <div className="difficulty-picker">
@@ -2357,17 +2588,26 @@ function HomeView({
               <div className="difficulty-picker">
                 <span>급수 선택</span>
                 <div className="difficulty-group is-large" aria-label="급수">
-                  {GRADE_KEYS.map((key) => (
-                    <button
-                      aria-pressed={grade === key}
-                      className={`difficulty-button ${grade === key ? "is-active" : ""}`}
-                      key={key}
-                      onClick={() => onGradeChange(key)}
-                      type="button"
-                    >
-                      {GRADE_LABELS[key]}
-                    </button>
-                  ))}
+                  {GRADE_KEYS.map((key) => {
+                    const summary = getGradeSummary(gradeProgress, key);
+
+                    return (
+                      <button
+                        aria-pressed={grade === key}
+                        className={`difficulty-button ${grade === key ? "is-active" : ""} ${
+                          summary?.mastered ? "is-mastered" : ""
+                        }`}
+                        key={key}
+                        onClick={() => onGradeChange(key)}
+                        type="button"
+                      >
+                        {GRADE_LABELS[key]}
+                        <small>
+                          {summary ? `${summary.mastered ? "★ " : ""}${summary.accuracy}%` : "도전 전"}
+                        </small>
+                      </button>
+                    );
+                  })}
                 </div>
               </div>
 
@@ -2735,6 +2975,7 @@ function GameView({
 
 function ResultView({
   accuracy,
+  autoSavedCount,
   dailyLeaderboard,
   difficulty,
   exportState,
@@ -2751,6 +2992,7 @@ function ResultView({
   savedWords,
   score,
   stats,
+  streakDays,
   subMode,
 }) {
   const resultTitle = getResultTitle(accuracy, mode, subMode);
@@ -2769,7 +3011,8 @@ function ResultView({
         </div>
         <p>
           정확도 {accuracy}% · 시도 {history.length}문제
-          {mode !== "saved" && <> · 난이도 {DIFFICULTIES[difficulty].label}</>}
+          {mode !== "saved" && mode !== "daily" && <> · 난이도 {DIFFICULTIES[difficulty].label}</>}
+          {mode === "daily" && <> · 오늘의 도전 {history.length}문제</>}
           {isGradeMode && (
             <>
               {" "}
@@ -2777,7 +3020,17 @@ function ResultView({
             </>
           )}
         </p>
-        {mode !== "saved" && (
+        {streakDays > 0 && (
+          <div className="streak-strip">
+            <FaFire aria-hidden="true" /> {streakDays}일 연속 출석 중
+          </div>
+        )}
+        {autoSavedCount > 0 && (
+          <div className="auto-saved-note">
+            <FaStar aria-hidden="true" /> 틀린 문제 {autoSavedCount}개를 저장한 단어에 담았어요
+          </div>
+        )}
+        {mode !== "saved" && mode !== "daily" && (
           <div className="best-strip">
             최고 기록 {stats.bestScore}개 · 최고 정확도 {stats.bestAccuracy}% · 총{" "}
             {stats.playCount}회 플레이 · 닉네임 {playerProfile.nickname}
