@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useReducer, useState } from "react";
+import { useEffect, useMemo, useReducer, useRef, useState } from "react";
 import {
   FaBolt,
   FaCalendarDay,
@@ -6,11 +6,11 @@ import {
   FaCheck,
   FaClock,
   FaFileAlt,
+  FaFire,
   FaHome,
   FaImage,
   FaInfoCircle,
   FaMedal,
-  FaPalette,
   FaPlay,
   FaRedoAlt,
   FaStar,
@@ -23,6 +23,20 @@ import {
 import idioms from "./data/idioms.json";
 import hanjaChars from "./data/hanjaChars.json";
 import hanjaWords from "./data/hanjaWords.json";
+import {
+  closeTossView,
+  getTossNickname,
+  getTossUserKey,
+  isTossEnvironment,
+  submitTossScore,
+  subscribeTossBack,
+  syncTossSafeArea,
+  triggerTossHaptic,
+} from "./toss.js";
+
+// 앱인토스 미니앱(또는 개발 서버의 devtools mock)에서 실행 중인지. 웹(Vercel)에서는 false.
+const IS_TOSS = isTossEnvironment();
+const APP_NAME = "사자성어 급수전";
 
 const TOTAL_SECONDS = 60;
 const COUNTDOWN_SECONDS = 3;
@@ -32,11 +46,13 @@ const STORAGE_KEYS = {
   bestAccuracy: "sjse_best_accuracy",
   playCount: "sjse_play_count",
   dailyLeaderboard: "sjse_daily_leaderboard",
-  gameTheme: "sjse_game_theme",
   nickname: "sjse_nickname",
   playerId: "sjse_player_id",
   soundMuted: "sjse_sound_muted",
   savedWords: "sjse_saved_words",
+  streak: "sjse_streak",
+  dailyChallenge: "sjse_daily_challenge",
+  gradeProgress: "sjse_grade_progress",
 };
 const MAX_LEADERBOARD_ENTRIES = 5;
 
@@ -58,7 +74,12 @@ const GRADE_LABELS = {
   jun3: "준3급",
   3: "3급",
 };
-const IDIOM_ENABLED_GRADES = new Set(["5", "jun4", "4", "jun3", "3"]);
+const IDIOM_ENABLED_GRADES = new Set(GRADE_KEYS.slice(GRADE_KEYS.indexOf("6")));
+const LOW_IDIOM_GRADES = new Set(["6", "jun5"]);
+const MIN_IDIOM_DISTRACTOR_POOL = 8;
+const DAILY_COUNT = 10;
+const MASTER_MIN_PLAYS = 3;
+const MASTER_MIN_ACCURACY = 80;
 const SUB_MODE_LABELS = {
   idiom: "사자성어",
   word: "단어",
@@ -71,12 +92,8 @@ const QUESTION_TYPE_LABELS = {
   WB: "빈칸 한자 채우기",
 };
 const BLANK_PROMPT_TYPES = ["A", "WB", "HE"];
-const GAME_THEMES = {
-  hanji: { label: "한지", description: "한지 보드", next: "notebook" },
-  notebook: { label: "노트", description: "코랄 노트", next: "hanji" },
-};
 const FEEDBACK_MAILTO = `mailto:contact@oshizi.com?subject=${encodeURIComponent(
-  "사자성어 퀴즈 건의",
+  "사자성어 급수전 건의",
 )}&body=${encodeURIComponent("건의 내용을 적어주세요.")}`;
 const INFO_PAGE_LINKS = [
   { label: "건의하기", path: "/ko/feedback" },
@@ -90,7 +107,7 @@ const INFO_PAGES = {
   "/ko/feedback": {
     title: "건의하기",
     summary:
-      "사자성어 퀴즈가 더 재미있고 정확해질 수 있도록 의견을 보내주세요.",
+      "사자성어 급수전이 더 재미있고 정확해질 수 있도록 의견을 보내주세요.",
     sections: [
       {
         heading: "어떤 의견이든 좋아요",
@@ -164,7 +181,7 @@ const INFO_PAGES = {
     ],
     actions: [
       {
-        href: "mailto:contact@oshizi.com?subject=%EC%82%AC%EC%9E%90%EC%84%B1%EC%96%B4%20%ED%80%B4%EC%A6%88%20%EB%AC%B8%EC%9D%98",
+        href: `mailto:contact@oshizi.com?subject=${encodeURIComponent("사자성어 급수전 문의")}`,
         label: "contact@oshizi.com",
       },
     ],
@@ -172,7 +189,7 @@ const INFO_PAGES = {
   "/ko/terms": {
     title: "이용약관",
     summary:
-      "사자성어 퀴즈를 이용하기 전에 알아두면 좋은 기본 약관입니다.",
+      "사자성어 급수전을 이용하기 전에 알아두면 좋은 기본 약관입니다.",
     sections: [
       {
         heading: "서비스 목적",
@@ -200,7 +217,7 @@ const INFO_PAGES = {
   "/ko/privacy": {
     title: "개인정보",
     summary:
-      "사자성어 퀴즈에서 저장하거나 사용할 수 있는 정보와 목적을 안내합니다.",
+      "사자성어 급수전에서 저장하거나 사용할 수 있는 정보와 목적을 안내합니다.",
     sections: [
       {
         heading: "저장되는 정보",
@@ -315,6 +332,7 @@ const initialState = {
   attempted: 0,
   history: [],
   usedIds: [],
+  savedQueue: [],
   selectedAnswer: null,
   lastResult: null,
   totalStartedAt: null,
@@ -449,8 +467,16 @@ function makeQuestion(usedIds) {
   };
 }
 
+function getGradeIdiomPool(grade) {
+  if (!LOW_IDIOM_GRADES.has(grade)) return idioms.filter((item) => item.grade === grade);
+
+  // 6급·준5급은 기출 사자성어가 1~2개뿐이라 그 급수 이하의 사자성어를 모두 출제한다.
+  const limit = GRADE_KEYS.indexOf(grade);
+  return idioms.filter((item) => item.grade && GRADE_KEYS.indexOf(item.grade) <= limit);
+}
+
 function makeGradeIdiomQuestion(usedIds, grade) {
-  const pool = idioms.filter((item) => item.grade === grade);
+  const pool = getGradeIdiomPool(grade);
   const remaining = pool.filter((item) => !usedIds.includes(item.id));
   if (remaining.length === 0) {
     return { question: null, usedIds };
@@ -458,7 +484,9 @@ function makeGradeIdiomQuestion(usedIds, grade) {
 
   const item = sample(remaining);
   const type = Math.random() < 0.5 ? "A" : "B";
-  const question = type === "A" ? makeTypeAQuestion(item, pool) : makeTypeBQuestion(item, pool);
+  const choicePool = pool.length >= MIN_IDIOM_DISTRACTOR_POOL ? pool : idioms;
+  const question =
+    type === "A" ? makeTypeAQuestion(item, choicePool) : makeTypeBQuestion(item, choicePool);
 
   return {
     question,
@@ -566,6 +594,36 @@ function makeWordQuestion(usedIds, grade) {
   return { question, usedIds: [...usedIds, item.id] };
 }
 
+// 저장한 단어(문제 복기에서 별표로 저장한 항목)를 원래 데이터에서 찾아 시험 문제로 만든다.
+function resolveSavedItem(entry) {
+  if (/^H/.test(entry.id)) {
+    const item = hanjaChars.find((candidate) => candidate.id === entry.id);
+    return item ? { kind: "char", item } : null;
+  }
+  if (/^W/.test(entry.id)) {
+    const item = hanjaWords.find((candidate) => candidate.id === entry.id);
+    return item ? { kind: "word", item } : null;
+  }
+  const item = idioms.find((candidate) => candidate.id === entry.id);
+  return item ? { kind: "idiom", item } : null;
+}
+
+function makeSavedQuestion({ kind, item }) {
+  if (kind === "char") {
+    return makeHunEumQuestion(
+      item,
+      hanjaChars.filter((candidate) => candidate.grade === item.grade),
+    );
+  }
+  if (kind === "word") {
+    const pool = hanjaWords.filter((candidate) => candidate.grade === item.grade);
+    return Math.random() < 0.5
+      ? makeWordMeaningQuestion(item, pool)
+      : makeWordBlankQuestion(item, pool);
+  }
+  return Math.random() < 0.5 ? makeTypeAQuestion(item, idioms) : makeTypeBQuestion(item, idioms);
+}
+
 function buildNextQuestion(usedIds, { mode, grade, subMode }) {
   if (mode === "grade") {
     return subMode === "word"
@@ -621,6 +679,115 @@ function loadSavedWords() {
 
 function saveSavedWords(savedWords) {
   localStorage.setItem(STORAGE_KEYS.savedWords, JSON.stringify(savedWords));
+}
+
+function loadJson(key, fallback) {
+  if (typeof window === "undefined") return fallback;
+
+  try {
+    const parsed = JSON.parse(localStorage.getItem(key) || "null");
+    return parsed && typeof parsed === "object" ? parsed : fallback;
+  } catch {
+    return fallback;
+  }
+}
+
+function saveJson(key, value) {
+  try {
+    localStorage.setItem(key, JSON.stringify(value));
+  } catch {
+    // 저장 공간을 쓸 수 없어도 게임은 계속된다.
+  }
+}
+
+function getYesterdayKey() {
+  return getTodayKey(new Date(Date.now() - 24 * 60 * 60 * 1000));
+}
+
+// 하루에 한 판이라도 풀면 출석이 이어진다. 어제까지 이어졌다면 오늘 안에 다시 풀어야 유지된다.
+function loadStreak() {
+  const saved = loadJson(STORAGE_KEYS.streak, {});
+  return {
+    last: typeof saved.last === "string" ? saved.last : "",
+    count: Number(saved.count) || 0,
+    best: Number(saved.best) || 0,
+  };
+}
+
+function getStreakDays(streak) {
+  return streak.last === getTodayKey() || streak.last === getYesterdayKey() ? streak.count : 0;
+}
+
+function bumpStreak(streak) {
+  const today = getTodayKey();
+  if (streak.last === today) return streak;
+
+  const count = streak.last === getYesterdayKey() ? streak.count + 1 : 1;
+  return { last: today, count, best: Math.max(streak.best, count) };
+}
+
+function loadDailyChallenge() {
+  const saved = loadJson(STORAGE_KEYS.dailyChallenge, {});
+  return {
+    date: typeof saved.date === "string" ? saved.date : "",
+    score: Number(saved.score) || 0,
+    total: Number(saved.total) || 0,
+  };
+}
+
+function loadGradeProgress() {
+  return loadJson(STORAGE_KEYS.gradeProgress, {});
+}
+
+function addGradeProgress(progress, grade, score, attempted) {
+  const current = progress[grade] || { plays: 0, correct: 0, attempted: 0 };
+  return {
+    ...progress,
+    [grade]: {
+      plays: current.plays + 1,
+      correct: current.correct + score,
+      attempted: current.attempted + attempted,
+    },
+  };
+}
+
+function getGradeSummary(progress, grade) {
+  const entry = progress[grade];
+  if (!entry || entry.attempted === 0) return null;
+
+  const accuracy = Math.round((entry.correct / entry.attempted) * 100);
+  return {
+    accuracy,
+    plays: entry.plays,
+    mastered: entry.plays >= MASTER_MIN_PLAYS && accuracy >= MASTER_MIN_ACCURACY,
+  };
+}
+
+// 날짜를 씨앗으로 쓰는 난수. 같은 날에는 누구에게나 같은 문제 묶음이 나온다.
+function createSeededRandom(seedText) {
+  let seed = 0;
+  for (const char of seedText) {
+    seed = (Math.imul(seed, 31) + char.charCodeAt(0)) >>> 0;
+  }
+
+  return () => {
+    seed = (seed + 0x6d2b79f5) >>> 0;
+    let value = seed;
+    value = Math.imul(value ^ (value >>> 15), value | 1);
+    value ^= value + Math.imul(value ^ (value >>> 7), value | 61);
+    return ((value ^ (value >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+function buildDailyQueue(dateKey) {
+  const random = createSeededRandom(`daily-${dateKey}`);
+  const pool = [...idioms].sort((a, b) => a.id.localeCompare(b.id));
+  for (let index = pool.length - 1; index > 0; index -= 1) {
+    const swapIndex = Math.floor(random() * (index + 1));
+    [pool[index], pool[swapIndex]] = [pool[swapIndex], pool[index]];
+  }
+
+  return pool.slice(0, DAILY_COUNT).map((item) => ({ kind: "idiom", item }));
 }
 
 function getTodayKey(date = new Date()) {
@@ -742,13 +909,6 @@ function loadPlayerProfile() {
   return profile;
 }
 
-function loadGameTheme() {
-  if (typeof window === "undefined") return "hanji";
-
-  const savedTheme = localStorage.getItem(STORAGE_KEYS.gameTheme);
-  return GAME_THEMES[savedTheme] ? savedTheme : "hanji";
-}
-
 function loadSoundMuted() {
   if (typeof window === "undefined") return false;
   return localStorage.getItem(STORAGE_KEYS.soundMuted) === "1";
@@ -810,8 +970,13 @@ async function parseJsonResponse(response) {
   return response.json();
 }
 
+// 토스 미니앱은 웹과 다른 도메인에서 열리므로 Vercel에 배포된 서버를 절대 주소로 부른다.
+const LEADERBOARD_API_URL = IS_TOSS
+  ? "https://fourword-quiz.vercel.app/api/leaderboard"
+  : "/api/leaderboard";
+
 async function fetchSharedLeaderboard() {
-  const response = await fetch("/api/leaderboard", {
+  const response = await fetch(LEADERBOARD_API_URL, {
     cache: "no-store",
     headers: { Accept: "application/json" },
   });
@@ -821,7 +986,7 @@ async function fetchSharedLeaderboard() {
 }
 
 async function submitSharedLeaderboard(entry) {
-  const response = await fetch("/api/leaderboard", {
+  const response = await fetch(LEADERBOARD_API_URL, {
     body: JSON.stringify(entry),
     cache: "no-store",
     headers: {
@@ -1039,7 +1204,7 @@ function buildResultImageBlob({ accuracy, difficulty, history, score }) {
 
     context.fillStyle = "#162027";
     context.font = "900 54px Apple SD Gothic Neo, Malgun Gothic, sans-serif";
-    context.fillText("사자성어 퀴즈 결과", 64, 84);
+    context.fillText("사자성어 급수전 결과", 64, 84);
     context.fillStyle = "#f25a48";
     context.font = "900 88px Apple SD Gothic Neo, Malgun Gothic, sans-serif";
     context.fillText(`${score}개 정답`, 64, 180);
@@ -1265,6 +1430,38 @@ function reducer(state, action) {
         subMode: action.subMode,
         countdownStartedAt: action.now,
       };
+    case "SAVED_START": {
+      return {
+        ...initialState,
+        phase: "playing",
+        mode: "saved",
+        difficulty: state.difficulty,
+        grade: state.grade,
+        subMode: state.subMode,
+        currentQuestion: makeSavedQuestion(action.queue[0]),
+        questionNumber: 1,
+        savedQueue: action.queue,
+        totalStartedAt: action.now,
+        questionStartedAt: action.now,
+        resultSaved: false,
+      };
+    }
+    case "DAILY_START": {
+      return {
+        ...initialState,
+        phase: "playing",
+        mode: "daily",
+        difficulty: state.difficulty,
+        grade: state.grade,
+        subMode: state.subMode,
+        currentQuestion: makeSavedQuestion(action.queue[0]),
+        questionNumber: 1,
+        savedQueue: action.queue,
+        totalStartedAt: action.now,
+        questionStartedAt: action.now,
+        resultSaved: false,
+      };
+    }
     case "START": {
       const now = action.now;
       const { question, usedIds } = buildNextQuestion([], {
@@ -1323,11 +1520,16 @@ function reducer(state, action) {
     }
     case "NEXT": {
       if (state.phase !== "feedback") return state;
-      const { question, usedIds } = buildNextQuestion(state.usedIds, {
-        mode: state.mode,
-        grade: state.grade,
-        subMode: state.subMode,
-      });
+      const isQueued = state.mode === "saved" || state.mode === "daily";
+      const savedNext = isQueued ? state.savedQueue[state.questionNumber] : null;
+      const { question, usedIds } =
+        isQueued
+          ? { question: savedNext ? makeSavedQuestion(savedNext) : null, usedIds: state.usedIds }
+          : buildNextQuestion(state.usedIds, {
+              mode: state.mode,
+              grade: state.grade,
+              subMode: state.subMode,
+            });
       if (!question) {
         return { ...state, phase: "result", currentQuestion: null, resultSaved: false };
       }
@@ -1358,12 +1560,24 @@ function reducer(state, action) {
       return {
         ...initialState,
         difficulty: state.difficulty,
-        mode: state.mode,
+        mode: state.mode === "saved" || state.mode === "daily" ? "casual" : state.mode,
         grade: state.grade,
         subMode: state.subMode,
       };
     case "MARK_SAVED":
       return { ...state, resultSaved: true };
+    case "SHIFT_TIME": {
+      // 앱이 백그라운드에 있거나 종료 확인창이 떠 있던 시간만큼 타이머 기준 시각을 뒤로 민다.
+      if (!(action.delta > 0)) return state;
+      const shift = (value) => (value == null ? value : value + action.delta);
+      return {
+        ...state,
+        totalStartedAt: shift(state.totalStartedAt),
+        questionStartedAt: shift(state.questionStartedAt),
+        countdownStartedAt: shift(state.countdownStartedAt),
+        feedbackUntil: shift(state.feedbackUntil),
+      };
+    }
     default:
       return state;
   }
@@ -1375,15 +1589,23 @@ function App() {
   const [stats, setStats] = useState(loadStats);
   const [dailyLeaderboard, setDailyLeaderboard] = useState(loadDailyLeaderboard);
   const [exportState, setExportState] = useState("idle");
-  const [gameTheme, setGameTheme] = useState(loadGameTheme);
   const [soundMuted, setSoundMuted] = useState(loadSoundMuted);
-  const [playerProfile] = useState(loadPlayerProfile);
+  const [playerProfile, setPlayerProfile] = useState(loadPlayerProfile);
   const [infoPath, setInfoPath] = useState(null);
   const [showExitConfirm, setShowExitConfirm] = useState(false);
   const [showGameInfo, setShowGameInfo] = useState(false);
   const [savedWords, setSavedWords] = useState(loadSavedWords);
+  const [streak, setStreak] = useState(loadStreak);
+  const [dailyChallenge, setDailyChallenge] = useState(loadDailyChallenge);
+  const [gradeProgress, setGradeProgress] = useState(loadGradeProgress);
+  const [autoSavedCount, setAutoSavedCount] = useState(0);
   const [showSavedWords, setShowSavedWords] = useState(false);
   const [savedWordsExportState, setSavedWordsExportState] = useState("idle");
+  const [isHidden, setIsHidden] = useState(
+    () => typeof document !== "undefined" && document.hidden,
+  );
+  // 앱이 백그라운드로 가거나 종료 확인창이 떠 있는 동안에는 게임 시간이 흐르지 않는다.
+  const shouldPause = isHidden || showExitConfirm;
 
   const questionDuration = DIFFICULTIES[state.difficulty].seconds;
   const totalLeft = secondsLeft(state.totalStartedAt, TOTAL_SECONDS, now);
@@ -1400,12 +1622,8 @@ function App() {
   const accuracy = getAccuracy(state.score, state.attempted);
 
   useEffect(() => {
-    document.title = infoPage ? `${infoPage.title} | 사자성어 퀴즈` : "사자성어 퀴즈";
+    document.title = infoPage ? `${infoPage.title} | ${APP_NAME}` : APP_NAME;
   }, [infoPage]);
-
-  useEffect(() => {
-    localStorage.setItem(STORAGE_KEYS.gameTheme, gameTheme);
-  }, [gameTheme]);
 
   useEffect(() => {
     localStorage.setItem(STORAGE_KEYS.soundMuted, soundMuted ? "1" : "0");
@@ -1417,16 +1635,55 @@ function App() {
 
   useEffect(() => {
     if (
-      state.phase !== "countdown" &&
-      state.phase !== "playing" &&
-      state.phase !== "feedback"
+      shouldPause ||
+      (state.phase !== "countdown" &&
+        state.phase !== "playing" &&
+        state.phase !== "feedback")
     ) {
       return undefined;
     }
 
     const interval = window.setInterval(() => setNow(Date.now()), 100);
     return () => window.clearInterval(interval);
-  }, [state.phase]);
+  }, [state.phase, shouldPause]);
+
+  // 일시정지가 끝나는 순간(cleanup) 멈춰 있던 시간만큼 타이머 기준 시각을 뒤로 민다.
+  useEffect(() => {
+    if (!shouldPause) return undefined;
+
+    const pausedAt = Date.now();
+    return () => {
+      dispatch({ type: "SHIFT_TIME", delta: Date.now() - pausedAt });
+      setNow(Date.now());
+    };
+  }, [shouldPause]);
+
+  useEffect(() => {
+    function handleVisibilityChange() {
+      setIsHidden(document.hidden);
+    }
+
+    document.addEventListener("visibilitychange", handleVisibilityChange);
+    return () => document.removeEventListener("visibilitychange", handleVisibilityChange);
+  }, []);
+
+  useEffect(() => {
+    let cancelled = false;
+
+    getTossUserKey().then((userKey) => {
+      if (cancelled || !userKey) return;
+      setPlayerProfile((current) => ({ ...current, playerId: userKey }));
+    });
+    // 토스 게임센터 프로필의 닉네임이 있으면 리더보드에 그 이름으로 기록한다.
+    getTossNickname().then((nickname) => {
+      if (cancelled || !nickname) return;
+      setPlayerProfile((current) => ({ ...current, nickname }));
+    });
+
+    return () => {
+      cancelled = true;
+    };
+  }, []);
 
   useEffect(() => {
     let cancelled = false;
@@ -1472,12 +1729,16 @@ function App() {
 
     if (state.phase !== "playing" && state.phase !== "feedback") return;
 
-    if (totalLeft <= 0) {
+    // 저장한 단어 시험은 시간 제한이 없고, 오늘의 도전은 문제당 시간만 있다.
+    const hasQuestionTimer = state.mode !== "saved";
+    const hasTotalTimer = hasQuestionTimer && state.mode !== "daily";
+
+    if (hasTotalTimer && totalLeft <= 0) {
       dispatch({ type: "END" });
       return;
     }
 
-    if (state.phase === "playing" && questionLeft <= 0) {
+    if (hasQuestionTimer && state.phase === "playing" && questionLeft <= 0) {
       dispatch({ type: "ANSWER", answer: null, now });
       return;
     }
@@ -1491,12 +1752,57 @@ function App() {
     state.countdownStartedAt,
     state.difficulty,
     state.feedbackUntil,
+    state.mode,
     state.phase,
     totalLeft,
   ]);
 
   useEffect(() => {
     if (state.phase !== "result" || state.resultSaved) return;
+
+    if (state.attempted > 0) {
+      setStreak((current) => {
+        const next = bumpStreak(current);
+        if (next !== current) saveJson(STORAGE_KEYS.streak, next);
+        return next;
+      });
+    }
+
+    if (state.mode === "saved") {
+      setAutoSavedCount(0);
+      dispatch({ type: "MARK_SAVED" });
+      return;
+    }
+
+    // 틀린 문제는 저장한 단어에 자동으로 담아 바로 복습할 수 있게 한다.
+    const knownIds = new Set(savedWords.map((item) => item.id));
+    const missed = [];
+    state.history.forEach((record) => {
+      if (!record.correct && !knownIds.has(record.source.id)) {
+        knownIds.add(record.source.id);
+        missed.push({ ...record.source, savedAt: new Date().toISOString() });
+      }
+    });
+    if (missed.length > 0) {
+      setSavedWords((current) => [...missed, ...current]);
+    }
+    setAutoSavedCount(missed.length);
+
+    if (state.mode === "daily") {
+      if (dailyChallenge.date !== getTodayKey()) {
+        const nextDaily = { date: getTodayKey(), score: state.score, total: state.attempted };
+        saveJson(STORAGE_KEYS.dailyChallenge, nextDaily);
+        setDailyChallenge(nextDaily);
+      }
+      dispatch({ type: "MARK_SAVED" });
+      return;
+    }
+
+    if (state.mode === "grade" && state.attempted > 0) {
+      const nextProgress = addGradeProgress(gradeProgress, state.grade, state.score, state.attempted);
+      saveJson(STORAGE_KEYS.gradeProgress, nextProgress);
+      setGradeProgress(nextProgress);
+    }
 
     const leaderboardEntry =
       state.mode === "casual" && state.attempted > 0
@@ -1519,6 +1825,10 @@ function App() {
         ? updateDailyLeaderboard(dailyLeaderboard, leaderboardEntry)
         : dailyLeaderboard;
     saveStats(nextStats);
+    if (IS_TOSS && state.mode === "casual" && state.attempted > 0) {
+      // 토스 게임센터 리더보드(캐주얼 모드 점수만). 웹 리더보드와 같은 기준이다.
+      submitTossScore(state.score);
+    }
     if (leaderboardEntry) {
       saveDailyLeaderboard(nextLeaderboard);
       submitSharedLeaderboard(leaderboardEntry)
@@ -1533,9 +1843,13 @@ function App() {
     dispatch({ type: "MARK_SAVED" });
   }, [
     accuracy,
+    dailyChallenge,
     dailyLeaderboard,
+    gradeProgress,
+    savedWords,
     state.attempted,
     state.difficulty,
+    state.grade,
     state.history,
     state.mode,
     state.phase,
@@ -1559,6 +1873,14 @@ function App() {
     window.addEventListener("keydown", handleKeyDown);
     return () => window.removeEventListener("keydown", handleKeyDown);
   });
+
+  // 토스 상단 뒤로가기. 구독은 한 번만 하고, 항상 최신 상태를 보는 핸들러를 ref로 넘긴다.
+  const nativeBackHandlerRef = useRef(() => {});
+  nativeBackHandlerRef.current = handleNativeBack;
+
+  useEffect(() => subscribeTossBack(() => nativeBackHandlerRef.current()), []);
+
+  useEffect(() => syncTossSafeArea(), []);
 
   const resultLabel = useMemo(() => {
     if (state.lastResult === "correct") return "정답!";
@@ -1606,8 +1928,53 @@ function App() {
     setShowExitConfirm(false);
   }
 
+  // 토스 상단 뒤로가기(또는 안드로이드 뒤로가기). 리스너가 등록되면 기본 동작이
+  // 막히므로, 홈에서는 직접 화면을 닫는다.
+  function handleNativeBack() {
+    if (showExitConfirm) {
+      setShowExitConfirm(false);
+      return;
+    }
+    if (showGameInfo) {
+      setShowGameInfo(false);
+      return;
+    }
+    if (showSavedWords) {
+      setShowSavedWords(false);
+      return;
+    }
+    if (infoPath) {
+      setInfoPath(null);
+      return;
+    }
+    if (state.phase === "playing" || state.phase === "feedback") {
+      setShowExitConfirm(true);
+      return;
+    }
+    if (state.phase !== "home") {
+      dispatch({ type: "HOME" });
+      return;
+    }
+    closeTossView();
+  }
+
   function showLeaderboardPreview() {
     dispatch({ type: "SHOW_LEADERBOARD", difficulty: state.difficulty });
+  }
+
+  function startSavedQuiz() {
+    const queue = shuffle(savedWords.map(resolveSavedItem).filter(Boolean));
+    if (queue.length === 0) return;
+
+    const startedAt = Date.now();
+    setNow(startedAt);
+    dispatch({ type: "SAVED_START", queue, now: startedAt });
+  }
+
+  function startDailyChallenge() {
+    const startedAt = Date.now();
+    setNow(startedAt);
+    dispatch({ type: "DAILY_START", queue: buildDailyQueue(getTodayKey()), now: startedAt });
   }
 
   function startGame() {
@@ -1623,10 +1990,6 @@ function App() {
     });
   }
 
-  function toggleGameTheme() {
-    setGameTheme((currentTheme) => GAME_THEMES[currentTheme]?.next || "hanji");
-  }
-
   function toggleSoundMuted() {
     setSoundMuted((currentMuted) => !currentMuted);
   }
@@ -1634,7 +1997,8 @@ function App() {
   function submitAnswer(answer) {
     if (state.phase !== "playing") return;
     const correct = answer === state.currentQuestion.answer;
-    if (navigator.vibrate) {
+    // 토스에서는 SDK 햅틱(iOS WebView는 navigator.vibrate 미지원), 웹에서는 진동으로 폴백.
+    if (!triggerTossHaptic(correct ? "success" : "error") && navigator.vibrate) {
       navigator.vibrate(correct ? 30 : [25, 25, 25]);
     }
     if (!soundMuted) {
@@ -1730,7 +2094,7 @@ function App() {
   }
 
   return (
-    <main className={`app-shell is-${state.phase}-phase theme-${gameTheme}`}>
+    <main className={`app-shell is-${state.phase}-phase theme-hanji`}>
       <div className="arcade-stage">
         {state.phase !== "countdown" &&
           state.phase !== "leaderboard" &&
@@ -1744,8 +2108,8 @@ function App() {
             onDifficultyChange={(difficulty) =>
               dispatch({ type: "SET_DIFFICULTY", difficulty })
             }
-            onHome={requestHome}
             questionNumber={state.questionNumber}
+            savedTotal={state.savedQueue.length}
             score={state.score}
             totalLeft={totalLeft}
           />
@@ -1754,7 +2118,6 @@ function App() {
         {state.phase === "home" && (
           <HomeView
             difficulty={state.difficulty}
-            gameTheme={gameTheme}
             mode={state.mode}
             grade={state.grade}
             subMode={state.subMode}
@@ -1765,11 +2128,21 @@ function App() {
             onGradeChange={(grade) => dispatch({ type: "SET_GRADE", grade })}
             onSubModeChange={(subMode) => dispatch({ type: "SET_SUBMODE", subMode })}
             onNavigateInfo={navigateInfoPage}
+            onOpenLeaderboard={showLeaderboardPreview}
             onShowGameInfo={() => setShowGameInfo(true)}
+            onShowSavedWords={() => setShowSavedWords(true)}
             onSoundToggle={toggleSoundMuted}
-            onStart={state.mode === "casual" ? showLeaderboardPreview : startGame}
-            onThemeToggle={toggleGameTheme}
+            onStartDaily={startDailyChallenge}
+            onStartSavedQuiz={startSavedQuiz}
+            onStart={
+              state.mode === "casual" && !IS_TOSS ? showLeaderboardPreview : startGame
+            }
+            savedCount={savedWords.length}
             soundMuted={soundMuted}
+            streakDays={getStreakDays(streak)}
+            streakDoneToday={streak.last === getTodayKey()}
+            dailyDone={dailyChallenge.date === getTodayKey() ? dailyChallenge : null}
+            gradeProgress={gradeProgress}
           />
         )}
 
@@ -1792,17 +2165,21 @@ function App() {
             onAnswer={submitAnswer}
             onFinish={() => dispatch({ type: "END" })}
             onHome={requestHome}
+            onSoundToggle={toggleSoundMuted}
             questionLeft={questionLeft}
             questionProgress={questionProgress}
             resultLabel={resultLabel}
             selectedAnswer={state.selectedAnswer}
+            soundMuted={soundMuted}
             totalLeft={totalLeft}
+            untimed={state.mode === "saved"}
           />
         )}
 
         {state.phase === "result" && (
           <ResultView
             accuracy={accuracy}
+            autoSavedCount={autoSavedCount}
             difficulty={state.difficulty}
             mode={state.mode}
             grade={state.grade}
@@ -1813,13 +2190,20 @@ function App() {
             onExportImage={exportImageResult}
             onExportText={exportTextResult}
             onHome={() => dispatch({ type: "HOME" })}
-            onRestart={startGame}
+            onRestart={
+              state.mode === "saved"
+                ? startSavedQuiz
+                : state.mode === "daily"
+                  ? startDailyChallenge
+                  : startGame
+            }
             onShowSavedWords={() => setShowSavedWords(true)}
             onToggleSaveWord={toggleSavedWord}
             playerProfile={playerProfile}
             savedWords={savedWords}
             score={state.score}
             stats={stats}
+            streakDays={getStreakDays(streak)}
           />
         )}
 
@@ -1839,6 +2223,7 @@ function App() {
       )}
 
       {showGameInfo && <GameInfoModal onClose={() => setShowGameInfo(false)} />}
+
     </main>
   );
 }
@@ -1852,7 +2237,7 @@ function InfoPage({ onHome, page }) {
         </button>
 
         <header className="info-header">
-          <span>사자성어 퀴즈</span>
+          <span>{APP_NAME}</span>
           <h1>{page.title}</h1>
           <p>{page.summary}</p>
         </header>
@@ -1891,7 +2276,7 @@ function SavedWordsView({ exportState, onExportImage, onExportText, onHome, onRe
         </button>
 
         <header className="info-header">
-          <span>사자성어 퀴즈</span>
+          <span>{APP_NAME}</span>
           <h1>저장한 단어</h1>
           <p>결과 화면에서 별표를 눌러 저장한 성어와 단어를 모아볼 수 있어요.</p>
         </header>
@@ -1951,31 +2336,38 @@ function Hud({
   grade,
   mode,
   onDifficultyChange,
-  onHome,
   phase,
   questionNumber,
+  savedTotal,
   score,
   subMode,
   totalLeft,
 }) {
-  const homeDisabled = phase === "home";
   const selectedDifficulty = DIFFICULTIES[difficulty] || DIFFICULTIES.normal;
   const isGradeMode = mode === "grade";
 
   return (
     <header className="hud">
-      <div className="logo-lockup" aria-label="사자성어 퀴즈">
+      <div className="logo-lockup" aria-label={APP_NAME}>
         <span className="logo-hanja" aria-hidden="true">四字</span>
         <span className="logo-copy">
           <span>사자성어</span>
-          <strong>퀴즈</strong>
+          <strong>급수전</strong>
         </span>
         <span className="logo-spark" aria-hidden="true">!</span>
       </div>
 
       {phase !== "home" && (
         <div className="hud-metrics" aria-label="게임 정보">
-          <Metric icon={<FaClock />} label="전체 시간" value={formatClock(totalLeft)} danger={totalLeft < 10} />
+          {mode === "saved" || mode === "daily" ? (
+            <Metric
+              icon={<FaStar />}
+              label="남은 문제"
+              value={Math.max(0, savedTotal - Math.max(1, questionNumber || 1) + 1)}
+            />
+          ) : (
+            <Metric icon={<FaClock />} label="전체 시간" value={formatClock(totalLeft)} danger={totalLeft < 10} />
+          )}
           <Metric icon={<FaTrophy />} label="점수" value={score} />
           <Metric icon={<FaBolt />} label="문제" value={`Q.${Math.max(1, questionNumber || 1)}`} />
         </div>
@@ -1995,6 +2387,14 @@ function Hud({
               {value.label}
             </button>
           ))}
+        </div>
+      ) : mode === "saved" || mode === "daily" ? (
+        <div
+          aria-label={mode === "saved" ? "저장한 단어 시험" : "오늘의 도전"}
+          className="difficulty-chip"
+        >
+          <span>모드</span>
+          <strong>{mode === "saved" ? "저장한 단어" : "오늘의 도전"}</strong>
         </div>
       ) : (
         <div
@@ -2018,16 +2418,6 @@ function Hud({
         </div>
       )}
 
-      <button
-        aria-label="홈으로"
-        className="icon-home"
-        disabled={homeDisabled}
-        onClick={onHome}
-        title="홈으로"
-        type="button"
-      >
-        <FaHome />
-      </button>
     </header>
   );
 }
@@ -2046,40 +2436,35 @@ function Metric({ danger = false, icon, label, value }) {
 
 function HomeView({
   difficulty,
-  gameTheme,
   grade,
   mode,
   onDifficultyChange,
   onGradeChange,
   onModeChange,
   onNavigateInfo,
+  onOpenLeaderboard,
   onShowGameInfo,
+  onShowSavedWords,
   onSoundToggle,
   onStart,
+  onStartDaily,
+  onStartSavedQuiz,
   onSubModeChange,
-  onThemeToggle,
+  dailyDone,
+  gradeProgress,
+  savedCount,
   soundMuted,
+  streakDays,
+  streakDoneToday,
   subMode,
 }) {
-  const currentTheme = GAME_THEMES[gameTheme] || GAME_THEMES.hanji;
-  const nextTheme = GAME_THEMES[currentTheme.next] || GAME_THEMES.hanji;
+  const [savedMenuOpen, setSavedMenuOpen] = useState(false);
   const isGradeMode = mode === "grade";
   const idiomDisabled = !IDIOM_ENABLED_GRADES.has(grade);
 
   return (
     <section className="home-view">
       <div className="home-toggle-row">
-        <button
-          aria-label={`현재 테마 ${currentTheme.description}. ${nextTheme.description} 테마로 변경`}
-          className="theme-toggle"
-          onClick={onThemeToggle}
-          title={`${currentTheme.description} 테마`}
-          type="button"
-        >
-          <FaPalette aria-hidden="true" />
-          <span>{currentTheme.label}</span>
-        </button>
-
         <button
           aria-label={soundMuted ? "효과음 켜기" : "효과음 끄기"}
           aria-pressed={soundMuted}
@@ -2091,6 +2476,19 @@ function HomeView({
           {soundMuted ? <FaVolumeMute aria-hidden="true" /> : <FaVolumeUp aria-hidden="true" />}
           <span>{soundMuted ? "무음" : "소리"}</span>
         </button>
+
+        {IS_TOSS && (
+          <button
+            aria-label="리더보드 보기"
+            className="theme-toggle"
+            onClick={onOpenLeaderboard}
+            title="리더보드"
+            type="button"
+          >
+            <FaMedal aria-hidden="true" />
+            <span>순위</span>
+          </button>
+        )}
 
         <button
           aria-label="게임 설명 보기"
@@ -2111,6 +2509,29 @@ function HomeView({
             <p className="landing-lead">
               {isGradeMode ? "한자급수 대비 스프린트" : "60초 사자성어 스프린트"}
             </p>
+          </div>
+
+          <div className="daily-card">
+            <div className="daily-streak">
+              <FaFire aria-hidden="true" className={streakDays > 0 ? "is-lit" : ""} />
+              <div>
+                <strong>{streakDays > 0 ? `${streakDays}일 연속` : "출석 시작"}</strong>
+                <small>
+                  {streakDoneToday ? "오늘 출석 완료" : "오늘 한 판이면 이어져요"}
+                </small>
+              </div>
+            </div>
+            <button className="daily-start" onClick={onStartDaily} type="button">
+              <FaCalendarDay aria-hidden="true" />
+              <span>
+                오늘의 도전
+                <small>
+                  {dailyDone
+                    ? `완료 ${dailyDone.score}/${dailyDone.total} · 재도전`
+                    : `사자성어 ${DAILY_COUNT}문제`}
+                </small>
+              </span>
+            </button>
           </div>
 
           <div className="difficulty-picker">
@@ -2135,22 +2556,58 @@ function HomeView({
             </div>
           </div>
 
+          <div className="saved-words-menu">
+            <button
+              aria-expanded={savedMenuOpen}
+              className="saved-words-toggle"
+              onClick={() => setSavedMenuOpen((open) => !open)}
+              type="button"
+            >
+              <FaStar aria-hidden="true" /> 저장한 단어 ({savedCount})
+            </button>
+            {savedMenuOpen && (
+              <div className="saved-words-options">
+                <button className="difficulty-button" onClick={onShowSavedWords} type="button">
+                  단어 보기
+                </button>
+                <button
+                  className="difficulty-button"
+                  disabled={savedCount === 0}
+                  onClick={onStartSavedQuiz}
+                  title={savedCount === 0 ? "저장한 단어가 없어요" : undefined}
+                  type="button"
+                >
+                  저장한 단어 시험
+                </button>
+              </div>
+            )}
+          </div>
+
           {isGradeMode && (
             <>
               <div className="difficulty-picker">
                 <span>급수 선택</span>
                 <div className="difficulty-group is-large" aria-label="급수">
-                  {GRADE_KEYS.map((key) => (
-                    <button
-                      aria-pressed={grade === key}
-                      className={`difficulty-button ${grade === key ? "is-active" : ""}`}
-                      key={key}
-                      onClick={() => onGradeChange(key)}
-                      type="button"
-                    >
-                      {GRADE_LABELS[key]}
-                    </button>
-                  ))}
+                  {GRADE_KEYS.map((key) => {
+                    const summary = getGradeSummary(gradeProgress, key);
+
+                    return (
+                      <button
+                        aria-pressed={grade === key}
+                        className={`difficulty-button ${grade === key ? "is-active" : ""} ${
+                          summary?.mastered ? "is-mastered" : ""
+                        }`}
+                        key={key}
+                        onClick={() => onGradeChange(key)}
+                        type="button"
+                      >
+                        {GRADE_LABELS[key]}
+                        <small>
+                          {summary ? `${summary.mastered ? "★ " : ""}${summary.accuracy}%` : "도전 전"}
+                        </small>
+                      </button>
+                    );
+                  })}
                 </div>
               </div>
 
@@ -2162,9 +2619,7 @@ function HomeView({
                     className={`difficulty-button ${subMode === "idiom" ? "is-active" : ""}`}
                     disabled={idiomDisabled}
                     onClick={() => onSubModeChange("idiom")}
-                    title={
-                      idiomDisabled ? "5급부터 사자성어 문제가 나와요" : undefined
-                    }
+                    title={idiomDisabled ? "6급부터 사자성어 문제가 나와요" : undefined}
                     type="button"
                   >
                     사자성어
@@ -2312,7 +2767,7 @@ function GameInfoModal({ onClose }) {
                 <span>게임 방식</span>
                 <h2>뜻과 한자를 번갈아 익혀요</h2>
                 <p>
-                  사자성어 퀴즈는 제한 시간 안에 뜻과 한자를 빠르게 연결해보는
+                  사자성어 급수전은 제한 시간 안에 뜻과 한자를 빠르게 연결해보는
                   학습형 게임입니다.
                 </p>
               </div>
@@ -2387,16 +2842,20 @@ function GameView({
   onAnswer,
   onFinish,
   onHome,
+  onSoundToggle,
   questionLeft,
   questionProgress,
   resultLabel,
   selectedAnswer,
+  soundMuted,
+  untimed,
 }) {
   const isFeedback = Boolean(lastResult);
   const showEasyHints = difficulty === "easy";
   const hasPromptReadings = showEasyHints && currentQuestion.type === "A";
   const gameViewClassName = [
     "game-view",
+    untimed ? "is-untimed" : "",
     lastResult ? `is-${lastResult}` : "",
     hasPromptReadings ? "has-prompt-readings" : "",
   ]
@@ -2411,6 +2870,16 @@ function GameView({
         <span className="question-type">
           {QUESTION_TYPE_LABELS[currentQuestion.type] || "문제"}
         </span>
+        <button
+          aria-label={soundMuted ? "효과음 켜기" : "효과음 끄기"}
+          aria-pressed={soundMuted}
+          className="question-sound"
+          onClick={onSoundToggle}
+          title={soundMuted ? "효과음 꺼짐" : "효과음 켜짐"}
+          type="button"
+        >
+          {soundMuted ? <FaVolumeMute aria-hidden="true" /> : <FaVolumeUp aria-hidden="true" />}
+        </button>
         {BLANK_PROMPT_TYPES.includes(currentQuestion.type) ? (
           <div className="hanja-prompt" aria-label={`문제 ${currentQuestion.prompt}`}>
             {[...currentQuestion.prompt].map((char, index) => {
@@ -2440,13 +2909,15 @@ function GameView({
         )}
       </div>
 
-      <div className={`timer-row is-${timerTone}`}>
-        <FaStopwatch aria-hidden="true" />
-        <div className="timer-track" aria-label="문제 타이머">
-          <span style={{ width: `${questionProgress * 100}%` }} />
+      {!untimed && (
+        <div className={`timer-row is-${timerTone}`}>
+          <FaStopwatch aria-hidden="true" />
+          <div className="timer-track" aria-label="문제 타이머">
+            <span style={{ width: `${questionProgress * 100}%` }} />
+          </div>
+          <strong>{displaySeconds(questionLeft)}초</strong>
         </div>
-        <strong>{displaySeconds(questionLeft)}초</strong>
-      </div>
+      )}
 
       <div className={`choice-grid ${showEasyHints ? "has-easy-hints" : ""}`}>
         {currentQuestion.choices.map((choice, index) => {
@@ -2504,6 +2975,7 @@ function GameView({
 
 function ResultView({
   accuracy,
+  autoSavedCount,
   dailyLeaderboard,
   difficulty,
   exportState,
@@ -2520,6 +2992,7 @@ function ResultView({
   savedWords,
   score,
   stats,
+  streakDays,
   subMode,
 }) {
   const resultTitle = getResultTitle(accuracy, mode, subMode);
@@ -2537,8 +3010,9 @@ function ResultView({
           <span>개 정답</span>
         </div>
         <p>
-          정확도 {accuracy}% · 시도 {history.length}문제 · 난이도{" "}
-          {DIFFICULTIES[difficulty].label}
+          정확도 {accuracy}% · 시도 {history.length}문제
+          {mode !== "saved" && mode !== "daily" && <> · 난이도 {DIFFICULTIES[difficulty].label}</>}
+          {mode === "daily" && <> · 오늘의 도전 {history.length}문제</>}
           {isGradeMode && (
             <>
               {" "}
@@ -2546,11 +3020,23 @@ function ResultView({
             </>
           )}
         </p>
-        <div className="best-strip">
-          최고 기록 {stats.bestScore}개 · 최고 정확도 {stats.bestAccuracy}% · 총{" "}
-          {stats.playCount}회 플레이 · 닉네임 {playerProfile.nickname}
-        </div>
-        {!isGradeMode && (
+        {streakDays > 0 && (
+          <div className="streak-strip">
+            <FaFire aria-hidden="true" /> {streakDays}일 연속 출석 중
+          </div>
+        )}
+        {autoSavedCount > 0 && (
+          <div className="auto-saved-note">
+            <FaStar aria-hidden="true" /> 틀린 문제 {autoSavedCount}개를 저장한 단어에 담았어요
+          </div>
+        )}
+        {mode !== "saved" && mode !== "daily" && (
+          <div className="best-strip">
+            최고 기록 {stats.bestScore}개 · 최고 정확도 {stats.bestAccuracy}% · 총{" "}
+            {stats.playCount}회 플레이 · 닉네임 {playerProfile.nickname}
+          </div>
+        )}
+        {mode === "casual" && (
           <DailyLeaderboard
             difficulty={difficulty}
             leaderboard={dailyLeaderboard}
